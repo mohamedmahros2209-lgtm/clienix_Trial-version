@@ -1615,6 +1615,9 @@ JsonValue DbEngine::list_clients(bool archived_only, const std::string& actor_us
       if (!vis_arr.empty()) {
         r["file_number"] = vis_arr[0].get("file_number");
         r["file_sub"] = vis_arr[0].get("file_sub");
+      } else {
+        r["file_number"] = "—";
+        r["file_sub"] = "";
       }
     }
     list.as_array_mut().push_back(JsonValue(std::move(r)));
@@ -1686,9 +1689,14 @@ JsonValue DbEngine::get_client_details(int64_t client_id, const std::string& act
   }
   client["files"] = files_arr;
   client["has_restricted_files"] = has_restricted_files;
-  if (primary_denied && !files_arr.as_array().empty()) {
-    client["file_number"] = files_arr.as_array()[0].get("file_number");
-    client["file_sub"] = files_arr.as_array()[0].get("file_sub");
+  if (primary_denied) {
+    if (!files_arr.as_array().empty()) {
+      client["file_number"] = files_arr.as_array()[0].get("file_number");
+      client["file_sub"] = files_arr.as_array()[0].get("file_sub");
+    } else {
+      client["file_number"] = "—";
+      client["file_sub"] = "";
+    }
   }
 
   JsonValue cv_obj = JsonValue::object();
@@ -1736,6 +1744,10 @@ JsonValue DbEngine::add_client(const JsonValue& payload, const std::string& acto
   if (!same_tax.empty()) {
     int64_t existing_cid = same_tax[0]["id"].as_int(0);
     std::string existing_name = same_tax[0]["client_name"].as_string();
+    if (!trim_str(actor_username).empty() &&
+        (!can_actor_access_client(existing_cid, actor_username) || is_client_file_restricted(existing_cid, actor_username))) {
+      return make_error("الرقم الضريبي مسجّل مسبقًا لعميل آخر — لا تملك صلاحية إضافة ملفات فرعية عليه.");
+    }
     auto same_client_file = query_rows(
       "SELECT id FROM client_files WHERE client_id = ? AND file_number = ? AND file_sub = ?",
       {DbParam::from_int(existing_cid), DbParam::from_text(file_no), DbParam::from_text(file_sub)});
