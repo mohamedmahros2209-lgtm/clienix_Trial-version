@@ -167,6 +167,10 @@ private:
   // File-level (main/sub file) restrictions for users limited to selected clients.
   std::set<int64_t> denied_file_ids(const std::string& actor_username);
   std::set<int64_t> denied_folder_ids(const std::string& actor_username);
+  bool is_client_file_restricted(int64_t client_id, const std::string& actor_username);
+  bool can_actor_access_client(int64_t client_id, const std::string& actor_username);
+  bool can_actor_access_file(int64_t client_id, int64_t file_id, const std::string& actor_username);
+  bool can_actor_access_folder(int64_t client_id, int64_t folder_id, const std::string& actor_username);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   mutable std::recursive_mutex mu_;

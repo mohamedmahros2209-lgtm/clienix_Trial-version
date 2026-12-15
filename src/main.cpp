@@ -1461,6 +1461,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                   settings->put_AreDefaultContextMenusEnabled(FALSE);
                   settings->put_AreDevToolsEnabled(FALSE);
                   settings->put_IsStatusBarEnabled(FALSE);
+                  ComPtr<ICoreWebView2Settings4> settings4;
+                  if (SUCCEEDED(settings.As(&settings4)) && settings4) {
+                    settings4->put_IsPasswordAutosaveEnabled(FALSE);
+                    settings4->put_IsGeneralAutofillEnabled(FALSE);
+                  }
                 }
 
                 ComPtr<ICoreWebView2_3> webview3;

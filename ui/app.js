@@ -1743,14 +1743,14 @@
                 data-files="${escapeHtml(normalizeDigits(filesTokens).toLowerCase())}">
                 <input type="checkbox" class="um-client-chk" value="${c.id}" ${assignedIds.has(Number(c.id)) ? 'checked' : ''} />
                 <span>${escapeHtml(c.client_name)}${Number(c.archived) === 1 ? ' (محفوظ)' : ''}</span>
-                <span dir="ltr" style="color:var(--clx-ink-muted);">${escapeHtml(c.file_number)}${c.file_sub ? '/' + escapeHtml(c.file_sub) : ''}</span>
+                <span dir="ltr" style="color:var(--clx-ink-muted);">${escapeHtml(c.file_number)}${c.file_sub ? '/' + escapeHtml(c.file_sub) : ''}${(c.files || []).length >= 2 ? ` · (${(c.files || []).length} ملفات)` : ''}</span>
               </label>${(() => {
                 const cFiles = c.files || [];
                 if (cFiles.length < 2) return '';
                 const hasExplicit = cFiles.some((f) => assignedFileIds.has(Number(f.id)));
                 const showBox = assignedIds.has(Number(c.id));
                 return `<div class="um-files-box ${showBox ? '' : 'hidden'}" data-client="${c.id}">
-                  <span class="um-files-title">الملفات المسموح بها:</span>
+                  <span class="um-files-title">الملفات المسموح بها (ألغِ تحديد الملفات غير المصرّح بها):</span>
                   ${cFiles.map((f) => `<label class="um-file-opt"><input type="checkbox" class="um-file-chk" value="${f.id}" ${(!hasExplicit || assignedFileIds.has(Number(f.id))) ? 'checked' : ''} /><span dir="ltr">${escapeHtml(f.file_number || '')}${f.file_sub ? '/' + escapeHtml(f.file_sub) : ''}</span><span>${Number(f.is_primary) === 1 ? '(رئيسي)' : '(فرعي)'}${f.label && f.label !== 'الملف الأساسي' ? ' ' + escapeHtml(f.label) : ''}</span></label>`).join('')}
                 </div>`;
               })()}`;
@@ -2362,7 +2362,8 @@
     });
   }
 
-  async function renderWorkspace() {
+  async function renderWorkspace(opts = {}) {
+    const preserveView = Boolean(opts && opts.preserveView);
     const renderSeq = ++workspaceRenderSeq;
     const main = document.getElementById('workspace-main');
     document.querySelectorAll('.clx-nav-btn[data-nav]').forEach((b) => {
@@ -2371,13 +2372,22 @@
 
     if (state.nav === 'clients' || state.nav === 'archive') {
       const archived = state.nav === 'archive';
-      if (!document.getElementById('clients-tbody')) {
+      const mainScrollTop = preserveView && main ? main.scrollTop : 0;
+      const mainScrollLeft = preserveView && main ? main.scrollLeft : 0;
+      const prevWrap = preserveView && main ? main.querySelector('.clx-table-wrap') : null;
+      const wrapScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+      const wrapScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+      const winScrollY = preserveView ? window.scrollY : 0;
+
+      if (!preserveView && !document.getElementById('clients-tbody')) {
         main.innerHTML = '<div class="clx-panel clx-loading-state">جاري تحميل بيانات العملاء...</div>';
       }
       const r = await callBackend('list_clients', { archived });
       if (renderSeq !== workspaceRenderSeq) return;
       state.clients = r.clients || [];
-      state.clientsVisibleLimit = CLIENT_PAGE_STEP;
+      if (!preserveView) {
+        state.clientsVisibleLimit = CLIENT_PAGE_STEP;
+      }
       if (Array.isArray(r.custom_columns)) state.customColumns = r.custom_columns;
 
       const isAdmin = state.user?.role === 'admin';
@@ -2525,6 +2535,23 @@
       renderClientTableBodyOnly();
       setupDraggableColumnHeaders();
       setupSortableColumnHeaders();
+
+      if (preserveView) {
+        const restoreScroll = () => {
+          if (main) {
+            main.scrollTop = mainScrollTop;
+            main.scrollLeft = mainScrollLeft;
+          }
+          const newWrap = main ? main.querySelector('.clx-table-wrap') : null;
+          if (newWrap) {
+            newWrap.scrollTop = wrapScrollTop;
+            newWrap.scrollLeft = wrapScrollLeft;
+          }
+          if (winScrollY) window.scrollTo(window.scrollX, winScrollY);
+        };
+        restoreScroll();
+        window.requestAnimationFrame(restoreScroll);
+      }
 
       document.getElementById('sort-file-combined-btn').onclick = () => {
         if (state.sort.key !== 'file_number' || !state.secondarySort || state.secondarySort.key !== 'file_sub') {
@@ -2900,6 +2927,7 @@
     const customVals = c.custom_fields || {};
     const isArchived = Number(c.archived) === 1 || c.archived === true;
     const isEdit = Boolean(existing);
+    const fileLocked = isEdit && Boolean(c.has_restricted_files);
     const vTax = !isEdit || canViewField('tax_number');
     const vComm = !isEdit || canViewField('commercial_register');
     const vNat = !isEdit || canViewField('national_id');
@@ -2910,8 +2938,8 @@
     openModal(existing ? 'تعديل بيانات العميل' : 'إضافة عميل جديد', `
       <div class="clx-form-grid">
         <div class="clx-field clx-col-span-2"><label>اسم العميل</label><input id="cm-name" class="clx-input" value="${escapeHtml(c.client_name)}" /></div>
-        <div class="clx-field"><label>رقم الفصل (رقم الملف)</label><input id="cm-file" class="clx-input" dir="ltr" placeholder="مثال: 571" value="${escapeHtml(c.file_number)}" /></div>
-        <div class="clx-field"><label>الرقم الفرعي (داخل الفصل)</label><input id="cm-sub" class="clx-input" dir="ltr" placeholder="مثال: 5" value="${escapeHtml(c.file_sub)}" /></div>
+        <div class="clx-field"><label>رقم الفصل (رقم الملف)</label><input id="cm-file" class="clx-input" dir="ltr" placeholder="مثال: 571" value="${escapeHtml(c.file_number)}" ${fileLocked ? 'disabled title="غير متاح عند تقييد صلاحيات الملفات"' : ''} /></div>
+        <div class="clx-field"><label>الرقم الفرعي (داخل الفصل)</label><input id="cm-sub" class="clx-input" dir="ltr" placeholder="مثال: 5" value="${escapeHtml(c.file_sub)}" ${fileLocked ? 'disabled title="غير متاح عند تقييد صلاحيات الملفات"' : ''} /></div>
         <div class="clx-field"><label>التسجيل الضريبي (9 أرقام)</label><input id="cm-tax" class="clx-input" dir="ltr" value="${escapeHtml(vTax ? c.tax_number : '')}" ${vTax ? '' : 'disabled placeholder="محجوب حسب صلاحياتك"'} /></div>
         <div class="clx-field"><label>السجل التجاري (اختياري)</label><input id="cm-comm" class="clx-input" dir="ltr" value="${escapeHtml(vComm ? c.commercial_register : '')}" ${vComm ? '' : 'disabled placeholder="محجوب حسب صلاحياتك"'} /></div>
         <div class="clx-field"><label>الرقم القومي</label><input id="cm-nat" class="clx-input" dir="ltr" value="${escapeHtml(vNat ? c.national_id : '')}" ${vNat ? '' : 'disabled placeholder="محجوب حسب صلاحياتك"'} /></div>
@@ -2971,8 +2999,8 @@
         const payload = {
           client_id: c.id,
           client_name: document.getElementById('cm-name').value,
-          file_number: document.getElementById('cm-file').value,
-          file_sub: document.getElementById('cm-sub').value,
+          file_number: fileLocked ? c.file_number : document.getElementById('cm-file').value,
+          file_sub: fileLocked ? c.file_sub : document.getElementById('cm-sub').value,
           tax_number: vTax ? document.getElementById('cm-tax').value : c.tax_number,
           commercial_register: vComm ? document.getElementById('cm-comm').value : c.commercial_register,
           national_id: vNat ? document.getElementById('cm-nat').value : c.national_id,
@@ -3143,7 +3171,7 @@
           <table class="clx-table clx-table-grid">
             <thead><tr><th>النوع</th><th>رقم الفصل</th><th>الرقم الفرعي</th><th>الوصف</th><th>المستندات</th><th>الحالة</th>${(showFileActions && !client.has_restricted_files) ? '<th>إجراءات</th>' : ''}</tr></thead>
             <tbody>
-              ${(client.files || []).length === 0 ? `<tr><td colspan="${(showFileActions && !client.has_restricted_files) ? 7 : 6}" style="text-align:center;padding:14px;">لا توجد ملفات مسجلة.</td></tr>` :
+              ${(client.files || []).length === 0 ? `<tr><td colspan="${(showFileActions && !client.has_restricted_files) ? 7 : 6}" style="text-align:center;padding:14px;">${client.has_restricted_files ? 'لا توجد ملفات مصرّح لك بالوصول إليها لهذا العميل.' : 'لا توجد ملفات مسجلة.'}</td></tr>` :
                 (client.files || []).map((f) => {
                   const isPrim = Number(f.is_primary) === 1;
                   const isHid = Number(f.is_hidden) === 1;
@@ -3172,7 +3200,10 @@
       ${(() => {
         const clientFiles = (client.files && client.files.length)
           ? client.files
-          : [{ id: 0, file_number: client.file_number, file_sub: client.file_sub, label: 'الملف الأساسي', is_primary: 1 }];
+          : (client.has_restricted_files ? [] : [{ id: 0, file_number: client.file_number, file_sub: client.file_sub, label: 'الملف الأساسي', is_primary: 1 }]);
+        if (clientFiles.length === 0) {
+          return '<div class="clx-panel" style="text-align:center;color:var(--clx-ink-muted);padding:18px;">لا توجد ملفات أو مجلدات مصرّح لك بالوصول إليها لهذا العميل.</div>';
+        }
         const realPrimary = clientFiles.find((x) => Number(x.is_primary) === 1) || null;
         return clientFiles.map((f) => {
           const fid = Number(f.id || 0);
@@ -4001,10 +4032,11 @@
         }
       }
     }
-    if (hb.sync_version && hb.sync_version !== state.syncVersion) {
-      state.syncVersion = String(hb.sync_version);
+    const nextSync = (hb.sync_version !== undefined && hb.sync_version !== null) ? String(hb.sync_version) : '';
+    if (nextSync && nextSync !== String(state.syncVersion || '')) {
+      state.syncVersion = nextSync;
       if ((state.nav === 'clients' || state.nav === 'archive') && !document.getElementById('clx-backdrop') && document.getElementById('clients-tbody')) {
-        void renderWorkspace();
+        void renderWorkspace({ preserveView: true });
       }
     }
   }
@@ -4036,6 +4068,12 @@
     inp.type = inp.type === 'password' ? 'text' : 'password';
   };
 
+  const loginUserInp = document.getElementById('login-username');
+  const loginPassInp = document.getElementById('login-password');
+  const loginRemChk = document.getElementById('login-remember');
+  if (loginUserInp) loginUserInp.addEventListener('input', () => { loginUserInp.dataset.userEdited = '1'; });
+  if (loginPassInp) loginPassInp.addEventListener('input', () => { loginPassInp.dataset.userEdited = '1'; });
+
   document.getElementById('login-form').onsubmit = async (e) => {
     e.preventDefault();
     const errBox = document.getElementById('login-error');
@@ -4045,10 +4083,11 @@
     submitBtn.disabled = true;
     submitBtn.textContent = 'جاري التحقق والدخول...';
     try {
+      const remembered = Boolean(loginRemChk && loginRemChk.checked);
       const res = await callBackend('login', {
-        username: document.getElementById('login-username').value.trim(),
-        password: document.getElementById('login-password').value,
-        remember: document.getElementById('login-remember').checked,
+        username: (loginUserInp ? loginUserInp.value : '').trim(),
+        password: loginPassInp ? loginPassInp.value : '',
+        remember: remembered,
       });
       if (res.license_required) {
         openLicenseModal(state.runtime.licensing);
@@ -4059,11 +4098,22 @@
         errBox.classList.remove('hidden');
         return;
       }
+      if (!remembered) {
+        if (loginUserInp) {
+          loginUserInp.value = '';
+          delete loginUserInp.dataset.userEdited;
+        }
+        if (loginPassInp) {
+          loginPassInp.value = '';
+          loginPassInp.type = 'password';
+          delete loginPassInp.dataset.userEdited;
+        }
+      }
       state.user = res.user;
       state.nav = 'clients';
       state.selectedClientId = null;
       state.latestAuditId = Number(res.latest_audit_id || 0);
-      state.syncVersion = String(res.sync_version || '');
+      state.syncVersion = (res.sync_version !== undefined && res.sync_version !== null) ? String(res.sync_version) : '';
       state.notifications = [];
       state.unreadNotifications = 0;
       const isAdmin = state.user.role === 'admin';
@@ -4089,6 +4139,17 @@
     await callBackend('logout', {});
     state.user = null;
     state.selectedClientId = null;
+    if (!loginRemChk || !loginRemChk.checked) {
+      if (loginUserInp) {
+        loginUserInp.value = '';
+        delete loginUserInp.dataset.userEdited;
+      }
+      if (loginPassInp) {
+        loginPassInp.value = '';
+        delete loginPassInp.dataset.userEdited;
+      }
+    }
+    if (loginPassInp) loginPassInp.type = 'password';
     document.getElementById('app-shell').classList.add('hidden');
     document.getElementById('login-view').classList.remove('hidden');
   };
@@ -4119,9 +4180,20 @@
       state.runtime.backend === 'postgres' ? 'PostgreSQL متصل' : 'SQLite محلي';
 
     if (res.login_prefs && res.login_prefs.remember) {
-      document.getElementById('login-username').value = res.login_prefs.username || '';
-      document.getElementById('login-password').value = res.login_prefs.password || '';
-      document.getElementById('login-remember').checked = true;
+      if (loginUserInp) loginUserInp.value = res.login_prefs.username || '';
+      if (loginPassInp) loginPassInp.value = res.login_prefs.password || '';
+      if (loginRemChk) loginRemChk.checked = true;
+    } else {
+      if (loginUserInp) loginUserInp.value = '';
+      if (loginPassInp) loginPassInp.value = '';
+      if (loginRemChk) loginRemChk.checked = false;
+      window.setTimeout(() => {
+        const loginView = document.getElementById('login-view');
+        if (loginView && !loginView.classList.contains('hidden') && loginRemChk && !loginRemChk.checked) {
+          if (loginUserInp && !loginUserInp.dataset.userEdited) loginUserInp.value = '';
+          if (loginPassInp && !loginPassInp.dataset.userEdited) loginPassInp.value = '';
+        }
+      }, 80);
     }
 
     if (res.update_info) {
