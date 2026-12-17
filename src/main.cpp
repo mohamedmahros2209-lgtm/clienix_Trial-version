@@ -249,6 +249,56 @@ std::vector<std::string> win32_pick_files(HWND owner, const wchar_t* filter, boo
   return res;
 }
 
+// Puts real files on the clipboard (same as Explorer "Copy"), so the user can paste
+// them straight into a WhatsApp / Gmail conversation with Ctrl+V.
+bool copy_files_to_clipboard(HWND owner, const std::vector<std::wstring>& paths) {
+  if (paths.empty()) return false;
+  size_t chars = 1;  // final double-NUL
+  for (const auto& pth : paths) chars += pth.size() + 1;
+  const size_t bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+  HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  if (!h) return false;
+  auto* df = static_cast<DROPFILES*>(GlobalLock(h));
+  if (!df) { GlobalFree(h); return false; }
+  df->pFiles = sizeof(DROPFILES);
+  df->fWide = TRUE;
+  wchar_t* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES));
+  for (const auto& pth : paths) {
+    memcpy(dst, pth.c_str(), (pth.size() + 1) * sizeof(wchar_t));
+    dst += pth.size() + 1;
+  }
+  GlobalUnlock(h);
+
+  bool opened = false;
+  for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
+    opened = OpenClipboard(owner) != FALSE;
+    if (!opened) Sleep(30);
+  }
+  if (!opened) { GlobalFree(h); return false; }
+  EmptyClipboard();
+  if (!SetClipboardData(CF_HDROP, h)) {
+    GlobalFree(h);
+    CloseClipboard();
+    return false;
+  }
+  // "Copy" (not "Cut") so the original file stays where it is.
+  const UINT fmt_effect = RegisterClipboardFormatW(L"Preferred DropEffect");
+  if (fmt_effect) {
+    HGLOBAL he = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (he) {
+      if (auto* eff = static_cast<DWORD*>(GlobalLock(he))) {
+        *eff = 1;  // DROPEFFECT_COPY
+        GlobalUnlock(he);
+        if (!SetClipboardData(fmt_effect, he)) GlobalFree(he);
+      } else {
+        GlobalFree(he);
+      }
+    }
+  }
+  CloseClipboard();
+  return true;
+}
+
 std::string win32_pick_save_file(HWND owner, const wchar_t* filter, const wchar_t* def_name, const wchar_t* def_ext) {
   wchar_t buffer[MAX_PATH]{};
   if (def_name) wcsncpy_s(buffer, def_name, MAX_PATH - 1);
@@ -804,12 +854,30 @@ clienix::JsonValue dispatch_bg_rpc(AppState& state,
     }
   }
 
+  if (method == "copy_document_to_clipboard") {
+    int64_t share_doc_id = p.get("doc_id").as_int(0);
+    std::string abs_path = state.db.resolve_doc_abs_path(share_doc_id);
+    if (abs_path.empty()) {
+      return JsonValue(JsonObject{{"ok", false}, {"error", "الملف غير موجود على القرص."}});
+    }
+    std::wstring wpath = utf8_to_wide(abs_path);
+    std::error_code ec_exists;
+    if (!std::filesystem::exists(std::filesystem::path(wpath), ec_exists)) {
+      return JsonValue(JsonObject{{"ok", false}, {"error", "الملف غير موجود على القرص."}});
+    }
+    if (!copy_files_to_clipboard(state.hwnd, {wpath})) {
+      return JsonValue(JsonObject{{"ok", false}, {"error", "تعذر نسخ الملف للحافظة."}});
+    }
+    return JsonValue(JsonObject{{"ok", true}});
+  }
+
   if (method == "open_external_url") {
     // Only WhatsApp links and mailto: are allowed, so the UI can never launch arbitrary programs.
     std::string url = p.get("url").as_string();
     const bool wa_link = url.rfind("https://wa.me/", 0) == 0 || url.rfind("https://api.whatsapp.com/", 0) == 0;
+    const bool gmail_link = url.rfind("https://mail.google.com/mail/", 0) == 0;
     const bool mail_link = url.rfind("mailto:", 0) == 0;
-    if ((!wa_link && !mail_link) || url.size() > 7000) {
+    if ((!wa_link && !mail_link && !gmail_link) || url.size() > 7000) {
       return JsonValue(JsonObject{{"ok", false}, {"error", "رابط غير مسموح به."}});
     }
     std::wstring wurl = utf8_to_wide(url);
@@ -1810,7 +1878,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                       std::string suggested_name = p.get("filename").as_string("");
                       if (suggested_name.empty()) suggested_name = "CLIENIX_Clients.pdf";
                       std::wstring wsuggest = utf8_to_wide(suggested_name);
-                      std::string dest = win32_pick_save_file(state.hwnd, L"PDF Document (*.pdf)\0*.pdf\0", wsuggest.c_str(), L"pdf");
+                      const bool share_to_clipboard = p.get("share_to_clipboard").as_bool(false);
+                      std::string dest;
+                      if (share_to_clipboard) {
+                        // No save dialog: write a temporary PDF and put it on the clipboard.
+                        std::wstring safe_name;
+                        for (wchar_t ch : wsuggest) {
+                          if (wcschr(L"\\/:*?\"<>|", ch) == nullptr && ch >= 32) safe_name.push_back(ch);
+                        }
+                        if (safe_name.empty()) safe_name = L"CLIENIX_Report.pdf";
+                        if (safe_name.size() < 4 || _wcsicmp(safe_name.c_str() + safe_name.size() - 4, L".pdf") != 0) safe_name += L".pdf";
+                        wchar_t tmp_buf[MAX_PATH]{};
+                        GetTempPathW(MAX_PATH, tmp_buf);
+                        std::filesystem::path share_dir = std::filesystem::path(tmp_buf) / L"CLIENIX_share";
+                        std::error_code ec_dir;
+                        std::filesystem::create_directories(share_dir, ec_dir);
+                        dest = wide_to_utf8((share_dir / safe_name).wstring());
+                      } else {
+                        dest = win32_pick_save_file(state.hwnd, L"PDF Document (*.pdf)\0*.pdf\0", wsuggest.c_str(), L"pdf");
+                      }
                       if (dest.empty()) {
                         clienix::JsonValue reply = clienix::JsonValue::object();
                         reply["id"] = id;
@@ -1839,13 +1925,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                       HRESULT phr = wv7->PrintToPdf(
                         wdest.c_str(), pdf_settings.Get(),
                         Callback<ICoreWebView2PrintToPdfCompletedHandler>(
-                          [&state, id](HRESULT hr, BOOL isOk) -> HRESULT {
+                          [&state, id, share_to_clipboard, wdest](HRESULT hr, BOOL isOk) -> HRESULT {
                             clienix::JsonValue reply = clienix::JsonValue::object();
                             reply["id"] = id;
                             bool good = SUCCEEDED(hr) && isOk == TRUE;
+                            std::string err_text = good ? "" : "تعذر إنشاء ملف PDF.";
+                            if (good && share_to_clipboard && !copy_files_to_clipboard(state.hwnd, {wdest})) {
+                              good = false;
+                              err_text = "تعذر نسخ الملف للحافظة.";
+                            }
                             reply["result"] = clienix::JsonValue(clienix::JsonObject{
                               {"ok", good},
-                              {"error", good ? "" : "تعذر إنشاء ملف PDF."}
+                              {"error", err_text}
                             });
                             state.post_json_ui(reply);
                             return S_OK;

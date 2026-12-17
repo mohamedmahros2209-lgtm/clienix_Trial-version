@@ -2925,61 +2925,83 @@
     return d.replace(/\D/g, '');
   }
 
-  function buildShareMessage(client, doc, channel) {
-    const senderEmail = (state.user && state.user.email) ? String(state.user.email) : '';
-    const lines = [`السادة / ${client.client_name}`, 'تحية طيبة وبعد،', ''];
-    if (doc) lines.push(`بخصوص المستند: ${doc.doc_title}`, '');
-    lines.push('وتفضلوا بقبول فائق الاحترام والتقدير.');
-    if (channel === 'email' && senderEmail) lines.push('', `للتواصل: ${senderEmail}`);
-    return lines.join('\n');
-  }
-
-  function openShareModal({ client, doc = null }) {
+  // Share a document or a report with the client.
+  // WhatsApp / Gmail cannot receive an attachment from another program, so the file itself is copied
+  // to the clipboard (like Explorer "Copy") and the chat / compose window is opened: Ctrl+V adds it.
+  function openShareModal({ client, doc = null, report = null, def = null }) {
+    const itemTitle = doc ? (doc.doc_title || 'مستند') : ((report && (report.report_title || (def && def.label))) || 'تقرير');
     const wa = normalizeWhatsAppNumber(client.whatsapp_number);
     const mail = String(client.contact_email || '').trim();
     const waOk = wa.length >= 8;
     const mailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail);
-    openModal(`مشاركة${doc ? ' المستند' : ''} مع العميل`, `
+    const senderEmail = (state.user && state.user.email) ? String(state.user.email).trim() : '';
+    openModal(`مشاركة ${doc ? 'المستند' : 'التقرير'} مع العميل`, `
       <div class="clx-share-box">
-        <div class="clx-share-client"><strong>${escapeHtml(client.client_name)}</strong>${doc ? `<span>المستند: ${escapeHtml(doc.doc_title)}</span>` : ''}</div>
+        <div class="clx-share-client"><strong>${escapeHtml(client.client_name)}</strong><span>${doc ? 'المستند' : 'التقرير'}: ${escapeHtml(itemTitle)}</span></div>
         <div class="clx-share-options">
           <button type="button" class="clx-share-opt" id="share-wa-btn" ${waOk ? '' : 'disabled'}>
             <strong>واتساب</strong>
             <span dir="ltr">${waOk ? escapeHtml(`+${wa}`) : 'لا يوجد رقم واتساب مسجل لهذا العميل'}</span>
           </button>
           <button type="button" class="clx-share-opt" id="share-mail-btn" ${mailOk ? '' : 'disabled'}>
-            <strong>بريد إلكتروني</strong>
+            <strong>Gmail</strong>
             <span dir="ltr">${mailOk ? escapeHtml(mail) : 'لا يوجد بريد إلكتروني مسجل لهذا العميل'}</span>
           </button>
         </div>
-        ${doc ? `<div class="clx-share-note">الملف نفسه لا يُرفق تلقائيًا: بعد فتح الرسالة اضغط «إظهار الملف» واسحبه إلى المحادثة أو الرسالة.
-          <button type="button" class="clx-btn clx-btn-secondary" id="share-reveal-btn">إظهار الملف في المجلد</button></div>` : ''}
+        ${mailOk ? '<div class="clx-share-note"><button type="button" class="clx-btn clx-btn-secondary" id="share-mailto-btn">أو الفتح ببرنامج البريد الافتراضي</button></div>' : ''}
         <div class="clx-share-note" id="share-msg"></div>
       </div>`, () => {
       const msgEl = document.getElementById('share-msg');
-      const open = async (url) => {
-        const res = await callBackend('open_external_url', { url });
-        if (!res || !res.ok) msgEl.textContent = (res && res.error) || 'تعذر فتح الرابط.';
-        else { showToast('تم فتح الرسالة، راجعها ثم اضغط إرسال.'); }
+      const allBtns = Array.from(document.querySelectorAll('.clx-share-opt, #share-mailto-btn'));
+      const prepareFile = async () => {
+        if (doc) return callBackend('copy_document_to_clipboard', { doc_id: Number(doc.id) });
+        const html = buildReportsPrintableHtml(client, def, [report]);
+        applyDynamicPrintPageStyle({ paperSize: 'A4', orientation: 'portrait', margin: 'normal' });
+        const sheet = document.getElementById('clx-pdf-export-sheet');
+        sheet.classList.remove('clx-fullpage-mode');
+        sheet.innerHTML = `<div>${html}</div>${buildPrintFooterStampHtml()}`;
+        try {
+          return await callBackend('export_clients_pdf', {
+            share_to_clipboard: true,
+            paper_size: 'a4',
+            orientation: 'portrait',
+            filename: `${itemTitle}.pdf`,
+          });
+        } finally {
+          sheet.innerHTML = '';
+        }
+      };
+      const run = async (buildUrl) => {
+        allBtns.forEach((b) => { b.disabled = true; });
+        msgEl.textContent = 'جارٍ تجهيز الملف...';
+        try {
+          const prep = await prepareFile();
+          if (!prep || !prep.ok) {
+            msgEl.textContent = (prep && prep.error) || 'تعذر تجهيز الملف للمشاركة.';
+            return;
+          }
+          const opened = await callBackend('open_external_url', { url: buildUrl() });
+          if (!opened || !opened.ok) {
+            msgEl.textContent = (opened && opened.error) || 'تعذر فتح الرابط.';
+            return;
+          }
+          msgEl.textContent = 'تم نسخ الملف. اضغط Ctrl+V داخل المحادثة أو الرسالة ليظهر الملف، ثم اضغط إرسال.';
+        } finally {
+          allBtns.forEach((b) => { if (!(b.id === 'share-wa-btn' && !waOk) && !(b.id === 'share-mail-btn' && !mailOk)) b.disabled = false; });
+        }
       };
       const waBtn = document.getElementById('share-wa-btn');
-      if (waBtn && waOk) {
-        waBtn.onclick = () => open(`https://wa.me/${wa}?text=${encodeURIComponent(buildShareMessage(client, doc, 'whatsapp'))}`);
-      }
+      if (waBtn && waOk) waBtn.onclick = () => run(() => `https://wa.me/${wa}`);
       const mailBtn = document.getElementById('share-mail-btn');
       if (mailBtn && mailOk) {
-        mailBtn.onclick = () => {
-          const subject = doc ? `${client.client_name} - ${doc.doc_title}` : `${client.client_name}`;
-          const body = buildShareMessage(client, doc, 'email').replace(/\n/g, '\r\n');
-          open(`mailto:${encodeURIComponent(mail).replace(/%40/g, '@')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`);
-        };
+        mailBtn.onclick = () => run(() => {
+          const acct = senderEmail ? `authuser=${encodeURIComponent(senderEmail)}&` : '';
+          return `https://mail.google.com/mail/?${acct}view=cm&fs=1&to=${encodeURIComponent(mail)}&su=${encodeURIComponent(itemTitle)}`;
+        });
       }
-      const revealBtn = document.getElementById('share-reveal-btn');
-      if (revealBtn && doc) {
-        revealBtn.onclick = async () => {
-          const res = await callBackend('reveal_document', { doc_id: Number(doc.id) });
-          if (!res || !res.ok) msgEl.textContent = (res && res.error) || 'تعذر إظهار الملف.';
-        };
+      const mailtoBtn = document.getElementById('share-mailto-btn');
+      if (mailtoBtn && mailOk) {
+        mailtoBtn.onclick = () => run(() => `mailto:${encodeURIComponent(mail).replace(/%40/g, '@')}?subject=${encodeURIComponent(itemTitle)}`);
       }
     });
   }
@@ -3205,7 +3227,6 @@
             ` : ''}
             ${canViewField('portals') ? '<button type="button" class="clx-btn clx-btn-secondary" id="open-portals-btn">المنظومة الإلكترونية</button>' : ''}
             ${canUpload ? '<button type="button" class="clx-btn clx-btn-primary" id="client-upload-doc-btn">+ رفع مستند</button>' : ''}
-            <button type="button" class="clx-btn clx-btn-secondary" id="share-client-btn" title="مشاركة مع العميل"><span class="clx-ico"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/></svg></span><span>مشاركة</span></button>
             ${canEdit ? '<button type="button" class="clx-btn clx-btn-secondary" id="edit-client-btn">تعديل العميل</button>' : ''}
             ${isAdmin ? '<button type="button" class="clx-btn clx-btn-danger" id="delete-client-ws-btn">حذف العميل</button>' : ''}
           </div>
@@ -3397,8 +3418,6 @@
     }
     const editBtn = document.getElementById('edit-client-btn');
     if (editBtn) editBtn.onclick = () => openClientModal(client);
-    const shareClientBtn = document.getElementById('share-client-btn');
-    if (shareClientBtn) shareClientBtn.onclick = () => openShareModal({ client });
     const delWsBtn = document.getElementById('delete-client-ws-btn');
     if (delWsBtn) {
       delWsBtn.onclick = () => askConfirm('حذف العميل نهائيًا', `سيتم حذف العميل «${client.client_name}» وجميع مجلداته ومستنداته ومواعيده نهائيًا. هل أنت متأكد؟`, 'حذف العميل', async () => {
@@ -3828,6 +3847,7 @@
                       </div>
                       <div class="clx-toolbar-group">
                         <button type="button" class="clx-btn clx-btn-secondary cr-print-btn" data-id="${rep.id}" style="padding:5px 11px;font-size:12px;">طباعة</button>
+                        <button type="button" class="clx-btn clx-btn-secondary cr-share-btn" data-id="${rep.id}" title="مشاركة التقرير مع العميل" style="padding:5px 11px;font-size:12px;"><span class="clx-ico"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/></svg></span></button>
                         ${mayEditThis
                           ? `<button type="button" class="clx-btn clx-btn-secondary cr-edit-btn" data-id="${rep.id}" style="padding:5px 11px;font-size:12px;">تعديل</button>`
                           : '<span class="clx-badge clx-badge-amber" title="التعديل مسموح فقط لكاتب التقرير أو المدير العام">للكاتب أو المدير العام فقط</span>'}
@@ -3889,6 +3909,13 @@
         });
       };
     }
+
+    document.querySelectorAll('.cr-share-btn').forEach((btn) => {
+      btn.onclick = () => {
+        const target = reports.find((x) => Number(x.id) === Number(btn.getAttribute('data-id')));
+        if (target) openShareModal({ client, report: target, def });
+      };
+    });
 
     document.querySelectorAll('.cr-print-btn').forEach((btn) => {
       btn.onclick = () => {
