@@ -758,6 +758,19 @@ bool DbEngine::ensure_schema(std::string& err_out) {
       "EXECUTE 'ALTER TABLE ' || r.tbl || ' DROP CONSTRAINT ' || quote_ident(r.conname); "
       "END LOOP; END $$;",
       {}, &pg_ignore);
+    // Support legacy PostgreSQL user_client_files tables created with a client_id column
+    exec_sql(
+      "DO $$ BEGIN "
+      "IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('user_client_files') "
+      "AND attname = 'client_id' AND NOT attisdropped) THEN "
+      "UPDATE user_client_files ucf SET client_id = cf.client_id "
+      "FROM client_files cf WHERE cf.id = ucf.file_id AND ucf.client_id IS NULL; "
+      "BEGIN "
+      "ALTER TABLE user_client_files ALTER COLUMN client_id DROP NOT NULL; "
+      "EXCEPTION WHEN OTHERS THEN NULL; "
+      "END; "
+      "END IF; END $$;",
+      {}, &pg_ignore);
   } else {
     std::string ignore_err;
     exec_sql("ALTER TABLE users ADD COLUMN can_view_phone INTEGER NOT NULL DEFAULT 1", {}, &ignore_err);
@@ -3136,6 +3149,8 @@ JsonValue DbEngine::add_user(const JsonValue& payload, const std::string& actor_
 
   std::set<int64_t> allowed_cids;
   std::set<int64_t> allowed_fids;
+  std::unordered_map<int64_t, int64_t> file_to_client;
+  bool ucf_has_client_id = false;
   if (scope == "selected") {
     for (const auto& cid : payload.get("allowed_client_ids").as_array()) {
       int64_t cval = cid.as_int(0);
@@ -3145,7 +3160,6 @@ JsonValue DbEngine::add_user(const JsonValue& payload, const std::string& actor_
     std::string q_err;
     auto all_cf = query_rows("SELECT id, client_id FROM client_files", {}, &q_err);
     if (!q_err.empty()) return make_error("تعذر التحقق من ملفات العملاء: " + q_err);
-    std::unordered_map<int64_t, int64_t> file_to_client;
     std::set<int64_t> clients_with_files;
     for (const auto& row : all_cf) {
       int64_t fid = row.at("id").as_int(0);
@@ -3165,6 +3179,24 @@ JsonValue DbEngine::add_user(const JsonValue& payload, const std::string& actor_
     for (int64_t cid : allowed_cids) {
       if (clients_with_files.count(cid) && !clients_covered.count(cid)) {
         return make_error("يجب تحديد ملف واحد على الأقل لكل عميل مختار.");
+      }
+    }
+    std::string c_err;
+    if (is_pg()) {
+      auto ucf_cols = query_rows(
+        "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('user_client_files') "
+        "AND attname = 'client_id' AND NOT attisdropped",
+        {}, &c_err);
+      ucf_has_client_id = c_err.empty() && !ucf_cols.empty();
+    } else {
+      auto ucf_cols = query_rows("PRAGMA table_info(user_client_files)", {}, &c_err);
+      if (c_err.empty()) {
+        for (const auto& cr : ucf_cols) {
+          if (cr.at("name").as_string() == "client_id") {
+            ucf_has_client_id = true;
+            break;
+          }
+        }
       }
     }
   }
@@ -3197,10 +3229,24 @@ JsonValue DbEngine::add_user(const JsonValue& payload, const std::string& actor_
       }
     }
     for (int64_t fval : allowed_fids) {
-      if (!exec_sql("INSERT INTO user_client_files (user_id, file_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
-                    {DbParam::from_int(uid), DbParam::from_int(fval)}, &tx_err)) {
-        if (in_tx) rollback_tx();
-        return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+      if (ucf_has_client_id) {
+        auto it = file_to_client.find(fval);
+        int64_t cval = (it != file_to_client.end()) ? it->second : 0;
+        if (cval <= 0) {
+          if (in_tx) rollback_tx();
+          return make_error("تعذر تحديد العميل المرتبط بالملف رقم " + std::to_string(fval) + ".");
+        }
+        if (!exec_sql("INSERT INTO user_client_files (user_id, client_id, file_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                      {DbParam::from_int(uid), DbParam::from_int(cval), DbParam::from_int(fval)}, &tx_err)) {
+          if (in_tx) rollback_tx();
+          return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+        }
+      } else {
+        if (!exec_sql("INSERT INTO user_client_files (user_id, file_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                      {DbParam::from_int(uid), DbParam::from_int(fval)}, &tx_err)) {
+          if (in_tx) rollback_tx();
+          return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+        }
       }
     }
   }
@@ -3255,6 +3301,8 @@ JsonValue DbEngine::update_user(int64_t user_id, const JsonValue& payload, const
   bool update_scope_lists = (scope == "selected" || payload.contains("allowed_client_ids") || payload.contains("allowed_file_ids") || scope == "all");
   std::set<int64_t> allowed_cids;
   std::set<int64_t> allowed_fids;
+  std::unordered_map<int64_t, int64_t> file_to_client;
+  bool ucf_has_client_id = false;
   if (scope == "selected") {
     for (const auto& cid : payload.get("allowed_client_ids").as_array()) {
       int64_t cval = cid.as_int(0);
@@ -3264,7 +3312,6 @@ JsonValue DbEngine::update_user(int64_t user_id, const JsonValue& payload, const
     std::string q_err;
     auto all_cf = query_rows("SELECT id, client_id FROM client_files", {}, &q_err);
     if (!q_err.empty()) return make_error("تعذر التحقق من ملفات العملاء: " + q_err);
-    std::unordered_map<int64_t, int64_t> file_to_client;
     std::set<int64_t> clients_with_files;
     for (const auto& row : all_cf) {
       int64_t fid = row.at("id").as_int(0);
@@ -3284,6 +3331,24 @@ JsonValue DbEngine::update_user(int64_t user_id, const JsonValue& payload, const
     for (int64_t cid : allowed_cids) {
       if (clients_with_files.count(cid) && !clients_covered.count(cid)) {
         return make_error("يجب تحديد ملف واحد على الأقل لكل عميل مختار.");
+      }
+    }
+    std::string c_err;
+    if (is_pg()) {
+      auto ucf_cols = query_rows(
+        "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('user_client_files') "
+        "AND attname = 'client_id' AND NOT attisdropped",
+        {}, &c_err);
+      ucf_has_client_id = c_err.empty() && !ucf_cols.empty();
+    } else {
+      auto ucf_cols = query_rows("PRAGMA table_info(user_client_files)", {}, &c_err);
+      if (c_err.empty()) {
+        for (const auto& cr : ucf_cols) {
+          if (cr.at("name").as_string() == "client_id") {
+            ucf_has_client_id = true;
+            break;
+          }
+        }
       }
     }
   }
@@ -3323,10 +3388,24 @@ JsonValue DbEngine::update_user(int64_t user_id, const JsonValue& payload, const
         }
       }
       for (int64_t fval : allowed_fids) {
-        if (!exec_sql("INSERT INTO user_client_files (user_id, file_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
-                      {DbParam::from_int(user_id), DbParam::from_int(fval)}, &tx_err)) {
-          if (in_tx) rollback_tx();
-          return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+        if (ucf_has_client_id) {
+          auto it = file_to_client.find(fval);
+          int64_t cval = (it != file_to_client.end()) ? it->second : 0;
+          if (cval <= 0) {
+            if (in_tx) rollback_tx();
+            return make_error("تعذر تحديد العميل المرتبط بالملف رقم " + std::to_string(fval) + ".");
+          }
+          if (!exec_sql("INSERT INTO user_client_files (user_id, client_id, file_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                        {DbParam::from_int(user_id), DbParam::from_int(cval), DbParam::from_int(fval)}, &tx_err)) {
+            if (in_tx) rollback_tx();
+            return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+          }
+        } else {
+          if (!exec_sql("INSERT INTO user_client_files (user_id, file_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                        {DbParam::from_int(user_id), DbParam::from_int(fval)}, &tx_err)) {
+            if (in_tx) rollback_tx();
+            return make_error("تعذر حفظ صلاحيات الملفات: " + tx_err);
+          }
         }
       }
     }

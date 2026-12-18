@@ -253,6 +253,27 @@ ALTER TABLE documents ADD COLUMN IF NOT EXISTS deleted_by TEXT NOT NULL DEFAULT 
 ALTER TABLE clients DROP CONSTRAINT IF EXISTS clients_file_number_file_sub_key;
 ALTER TABLE client_files DROP CONSTRAINT IF EXISTS client_files_file_number_file_sub_key;
 
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('user_client_files')
+          AND attname = 'client_id'
+          AND NOT attisdropped
+    ) THEN
+        UPDATE user_client_files ucf
+        SET client_id = cf.client_id
+        FROM client_files cf
+        WHERE cf.id = ucf.file_id
+          AND ucf.client_id IS NULL;
+        BEGIN
+            ALTER TABLE user_client_files ALTER COLUMN client_id DROP NOT NULL;
+        EXCEPTION WHEN OTHERS THEN
+            NULL;
+        END;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_clients_tax_number ON clients (tax_number);
 CREATE INDEX IF NOT EXISTS idx_clients_file_number ON clients (file_number, file_sub);
 CREATE INDEX IF NOT EXISTS idx_documents_client_folder ON documents (client_id, folder_id);
